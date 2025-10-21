@@ -23,6 +23,8 @@
       "google.gemini-cli-vscode-ide-companion"
       # ESLint for code quality and finding errors
       "dbaeumer.vscode-eslint"
+      # Prisma extension for syntax highlighting, formatting, and autocompletion
+      "prisma.prisma"
     ];
 
     # Enable previews
@@ -37,9 +39,21 @@
       onCreate = {
         # Open editors for the following files by default, if they exist:
         default.openFiles = [ ".idx/dev.nix" "README.md" "04-mvp-platform-tecnico.md" ];
+        # Initialize and start PostgreSQL
+        postgres-init = ''
+          mkdir -p $HOME/.postgres/data
+          initdb -D $HOME/.postgres/data
+          pg_ctl -D $HOME/.postgres/data -l $HOME/.postgres/logfile start
+          createuser -s postgres || true
+          psql -c "ALTER USER postgres WITH PASSWORD '''postgres''';" || true
+          createdb -O postgres realtyfundegypt || true
+        '';
       };
       # Runs when the workspace is (re)started
-      onStart = {};
+      onStart = {
+        # Start PostgreSQL
+        postgres-start = "pg_ctl -D $HOME/.postgres/data -l $HOME/.postgres/logfile start || true";
+      };
     };
   };
 }
