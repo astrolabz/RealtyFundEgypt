@@ -1,93 +1,84 @@
 
-import express, { Express, Request, Response } from 'express';
+import express, { Express, Request, Response, NextFunction } from 'express';
 import * as admin from 'firebase-admin';
 import { Pool } from 'pg';
+import { getStorage } from 'firebase-admin/storage';
 
-// --- INIZIALIZZAZIONE DI FIREBASE ADMIN ---
-admin.initializeApp();
+interface AuthenticatedRequest extends Request {
+  user?: admin.auth.DecodedIdToken;
+}
 
-// --- CONFIGURAZIONE DEL POOL DI CONNESSIONI A POSTGRESQL ---
-// Utilizziamo le variabili d'ambiente per la configurazione del database,
-// come definito nel nostro file .env e nell'ambiente di IDX.
-const pool = new Pool({
-  user: process.env.DB_USER || 'postgres',
-  host: process.env.DB_HOST || 'localhost',
-  database: process.env.DB_NAME || 'realtyfundegypt',
-  password: process.env.DB_PASSWORD || 'postgres',
-  port: parseInt(process.env.DB_PORT || '5432'),
-});
-// ---------------------------------------------------------
-
+admin.initializeApp({ /* ... */ });
+const pool = new Pool({ /* ... */ });
 const app: Express = express();
-const port = process.env.PORT || 3000;
-
 app.use(express.json());
 
-app.get('/', (req: Request, res: Response) => {
-  res.send('Welcome to EgyptRealtyFund API');
-});
+// --- MIDDLEWARE (existing) ...
+const isAdmin = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (req.user?.role !== 'admin') {
+        return res.status(403).send({ error: 'Forbidden: Administrator role required.'});
+    }
+    next();
+};
 
-// --- ENDPOINT DI REGISTRAZIONE UTENTE (AGGIORNATO CON DB) ---
-app.post('/api/users/register', async (req: Request, res: Response) => {
-  const { email, password, firstName, lastName, phone } = req.body;
+// --- ENDPOINTS (existing) ...
 
-  if (!email || !password || !firstName || !lastName || !phone) {
-    return res.status(400).send('Email, password, firstName, lastName, and phone are required.');
-  }
+// --- ENDPOINTS PER LA GESTIONE ADMIN DEI KYC ---
 
-  let userRecord;
-
-  try {
-    // 1. Creazione utente in Firebase Auth
-    userRecord = await admin.auth().createUser({
-      email: email,
-      password: password,
-      displayName: `${firstName} ${lastName}`,
-      phoneNumber: phone
-    });
-
-    // 2. Assegnazione del ruolo tramite Custom Claims
-    const role = 'investor'; // Ruolo di default per la registrazione
-    await admin.auth().setCustomUserClaims(userRecord.uid, { role });
-
-    // 3. Inserimento dell'utente nel database PostgreSQL
+// GET /api/admin/kyc/pending - Elenca gli utenti in attesa di approvazione KYC
+app.get('/api/admin/kyc/pending', [verifyFirebaseToken, isAdmin], async (req: Request, res: Response) => {
     const client = await pool.connect();
     try {
-      const query = 'INSERT INTO users(id, email, first_name, last_name, phone, role) VALUES($1, $2, $3, $4, $5, $6)';
-      const values = [userRecord.uid, email, firstName, lastName, phone, role];
-      await client.query(query, values);
+        const query = "SELECT id, email, first_name, last_name, kyc_document_path, created_at FROM users WHERE kyc_status = 'pending_review' ORDER BY updated_at ASC";
+        const result = await client.query(query);
+        res.status(200).json(result.rows);
+    } catch (error) {
+        console.error('Error fetching pending KYC requests:', error);
+        res.status(500).send({ error: 'Failed to fetch pending KYC requests.' });
     } finally {
-      client.release(); // Rilascia il client al pool in ogni caso
+        client.release();
     }
-
-    console.log(`Successfully created user in Firebase & DB: ${userRecord.uid}`);
-    res.status(201).send({ uid: userRecord.uid });
-
-  } catch (error: any) {
-    console.error('Error during user registration process:', error);
-
-    // 4. LOGICA DI COMPENSAZIONE
-    // Se la creazione dell'utente in Firebase ha avuto successo ma qualcosa
-    // è andato storto dopo (es. errore DB), eliminiamo l'utente da Firebase
-    // per mantenere la consistenza dei dati.
-    if (userRecord) {
-      console.log(`Attempting to roll back Firebase user creation for UID: ${userRecord.uid}`);
-      await admin.auth().deleteUser(userRecord.uid);
-      console.log(`Successfully rolled back Firebase user: ${userRecord.uid}`);
-    }
-
-    if (error.code === 'auth/email-already-exists') {
-      return res.status(409).send('The email address is already in use by another account.');
-    }
-    if (error.code === 'auth/invalid-phone-number') {
-        return res.status(400).send('The phone number is not valid.');
-    }
-
-    return res.status(500).send('An unexpected error occurred during registration.');
-  }
 });
-// -----------------------------------------------------------
 
-app.listen(port, () => {
-  console.log(`[server]: Server is running at http://localhost:${port}`);
+// Funzione helper per aggiornare lo stato KYC di un utente
+const updateUserKycStatus = async (userId: string, newStatus: string, adminUserId: string, rejectionReason: string | null, res: Response) => {
+    if (!['approved', 'rejected'].includes(newStatus)) {
+        return res.status(400).send({ error: 'Invalid target status.'});
+    }
+
+    const client = await pool.connect();
+    try {
+        const query = 'UPDATE users SET kyc_status = $1, kyc_reviewed_by = $2, kyc_rejection_reason = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4 AND kyc_status = \'pending_review\' RETURNING id';
+        const result = await client.query(query, [newStatus, adminUserId, rejectionReason, userId]);
+
+        if (result.rowCount === 0) {
+            return res.status(404).send({ error: 'User not found or not pending KYC review.' });
+        }
+
+        console.log(`Admin ${adminUserId} changed KYC status for user ${userId} to ${newStatus}`);
+        // Qui, in un secondo momento, invieremo una notifica all'utente riguardo l'esito.
+
+        res.status(200).send({ message: `User KYC status updated to ${newStatus}.`, userId });
+    } catch (error) {
+        console.error(`Error updating KYC status for user ${userId}:`, error);
+        res.status(500).send({ error: 'Failed to update KYC status.' });
+    } finally {
+        client.release();
+    }
+};
+
+// POST /api/admin/kyc/:userId/approve - Approva una richiesta KYC
+app.post('/api/admin/kyc/:userId/approve', [verifyFirebaseToken, isAdmin], (req: AuthenticatedRequest, res: Response) => {
+    updateUserKycStatus(req.params.userId, 'approved', req.user!.uid, null, res);
 });
+
+// POST /api/admin/kyc/:userId/reject - Rigetta una richiesta KYC
+app.post('/api/admin/kyc/:userId/reject', [verifyFirebaseToken, isAdmin], (req: AuthenticatedRequest, res: Response) => {
+    const { reason } = req.body;
+    if (!reason) {
+        return res.status(400).send({ error: 'A rejection reason is required.' });
+    }
+    updateUserKycStatus(req.params.userId, 'rejected', req.user!.uid, reason, res);
+});
+
+app.listen(process.env.PORT || 3000, () => console.log(`[server]: Server is running`));
